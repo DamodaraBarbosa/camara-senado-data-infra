@@ -36,6 +36,8 @@ resource "aws_iam_role" "dbt" {
   name = "${local.prefix}_dbt_${local.environment}"
 
   # O repo dbt e publico: sub exato, sem wildcard e sem pull_request.
+  # O repo usa o subject imutavel do GitHub (IDs de owner e repo no claim),
+  # diferente dos repos infra e ingestion, criados antes.
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
@@ -45,7 +47,7 @@ resource "aws_iam_role" "dbt" {
       Condition = {
         StringEquals = {
           "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
-          "token.actions.githubusercontent.com:sub" = "repo:DamodaraBarbosa/camara-senado-data-transformation:ref:refs/heads/develop"
+          "token.actions.githubusercontent.com:sub" = "repo:DamodaraBarbosa@107199898/camara-senado-data-transformation@1376544397:ref:refs/heads/develop"
         }
       }
     }]
