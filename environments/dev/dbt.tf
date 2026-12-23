@@ -9,6 +9,11 @@ locals {
   dbt_glue_arn   = "arn:aws:glue:${var.aws_region}:${data.aws_caller_identity.current.account_id}"
   dbt_athena_arn = "arn:aws:athena:${var.aws_region}:${data.aws_caller_identity.current.account_id}"
   dbt_databases  = [for schema in var.schema_names : "${local.dbt_bucket}-${schema}"]
+
+  # Raw de prod, somente leitura: os recursos pertencem a environments/prod,
+  # aqui so o nome e referenciado.
+  dbt_prod_bucket       = "${local.prefix}-camara-prod-db"
+  dbt_prod_raw_database = "${local.dbt_prod_bucket}-raw"
 }
 
 # Sem enforce: o profile do dbt define s3_staging_dir e s3_data_dir, e um
@@ -133,6 +138,41 @@ resource "aws_iam_policy" "dbt" {
         Effect   = "Allow"
         Action   = ["s3:GetObject"]
         Resource = ["arn:aws:s3:::${local.dbt_bucket}/raw/*"]
+      },
+      {
+        Sid    = "GlueReadProdRaw"
+        Effect = "Allow"
+        Action = [
+          "glue:GetTable", "glue:GetTables",
+          "glue:GetTableVersion", "glue:GetTableVersions",
+          "glue:GetPartition", "glue:GetPartitions", "glue:BatchGetPartition"
+        ]
+        Resource = [
+          "${local.dbt_glue_arn}:catalog",
+          "${local.dbt_glue_arn}:database/${local.dbt_prod_raw_database}",
+          "${local.dbt_glue_arn}:table/${local.dbt_prod_raw_database}/*"
+        ]
+      },
+      {
+        Sid      = "S3ProdBucketLocation"
+        Effect   = "Allow"
+        Action   = ["s3:GetBucketLocation"]
+        Resource = ["arn:aws:s3:::${local.dbt_prod_bucket}"]
+      },
+      {
+        Sid      = "S3ListProdRaw"
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket"]
+        Resource = ["arn:aws:s3:::${local.dbt_prod_bucket}"]
+        Condition = {
+          StringLike = { "s3:prefix" = ["raw/", "raw/*"] }
+        }
+      },
+      {
+        Sid      = "S3ReadProdRaw"
+        Effect   = "Allow"
+        Action   = ["s3:GetObject"]
+        Resource = ["arn:aws:s3:::${local.dbt_prod_bucket}/raw/*"]
       },
       {
         Sid    = "S3WriteDbtAndResults"
