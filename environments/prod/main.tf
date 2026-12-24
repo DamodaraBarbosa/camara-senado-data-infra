@@ -618,7 +618,7 @@ resource "aws_s3_bucket_lifecycle_configuration" "catalog" {
     # A regra de versoes nao-atuais so faz sentido com o versionamento ligado.
     depends_on = [aws_s3_bucket_versioning.catalog]
 
-    # A mais urgente das tres. O _write_s3 aborta o multipart no except, mas um
+    # A mais urgente. O _write_s3 aborta o multipart no except, mas um
     # kill duro do container (OOM, task Fargate morta) deixa partes orfas que
     # faturam em silencio e nao aparecem em `s3 ls`. O pipeline sobe 632 MB por
     # multipart toda semana.
@@ -647,22 +647,10 @@ resource "aws_s3_bucket_lifecycle_configuration" "catalog" {
         }
     }
 
-    # ~8 semanas de snapshots ficam quentes; o resto vai para Glacier Instant
-    # Retrieval, que mantem leitura em milissegundos (o dbt pode precisar de
-    # historico) a uma fracao do custo do Standard.
-    rule {
-        id     = "archive-old-snapshots"
-        status = "Enabled"
-
-        filter {
-            prefix = "raw/"
-        }
-
-        transition {
-            days          = 60
-            storage_class = "GLACIER_IR"
-        }
-    }
+    # Sem transicao para Glacier IR em raw/: o dbt rele o historico inteiro a
+    # cada build, e o GIR cobra por GB lido (US$ 0,03) mais do que economiza por
+    # mes (~US$ 0,019/GB). Em 2026-12-23 foram 442 GB recuperados, US$ 13,28.
+    # Rever quando o dbt passar a ler so os snapshots novos.
 }
 
 # SSE e Public Access Block existem nos dois buckets de producao, mas por
