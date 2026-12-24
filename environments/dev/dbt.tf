@@ -25,6 +25,11 @@ resource "aws_athena_workgroup" "dbt" {
     enforce_workgroup_configuration    = false
     publish_cloudwatch_metrics_enabled = true
 
+    # Cancela a query que passar de 50 GB. Vale mesmo sem enforce, que so trata
+    # das configuracoes do cliente. A maior query do dbt lia ~24 GB em
+    # 2026-12-24 e cresce a cada ingestao: rever se o build passar a ser cancelado.
+    bytes_scanned_cutoff_per_query = 50 * pow(1024, 3)
+
     engine_version {
       selected_engine_version = "Athena engine version 3"
     }
