@@ -194,3 +194,202 @@ resource "aws_iam_role_policy_attachment" "dbt" {
   role       = aws_iam_role.dbt.name
   policy_arn = aws_iam_policy.dbt.arn
 }
+
+# Slim CI: role assumed by the dbt build job of pull requests in the dbt repo.
+# Separate from the deploy role because PR code runs before review: it reads the
+# dev and prod raw tables, but only writes to throwaway "<bucket>-ci-pr-<n>"
+# databases and to the dbt/ci/ prefix.
+
+locals {
+  dbt_ci_database_prefix = "${local.dbt_bucket}-ci-pr-"
+  dbt_read_databases = concat(
+    [for db in local.dbt_databases : db if db != "${local.dbt_bucket}-raw"],
+    [local.dbt_prod_raw_database]
+  )
+}
+
+resource "aws_iam_role" "dbt_ci" {
+  name = "${local.prefix}_dbt_ci_${local.environment}"
+
+  # The dbt repo is public: exact sub, bound to the "ci" GitHub Environment,
+  # which requires a reviewer before the job gets a token.
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Federated = data.aws_iam_openid_connect_provider.github.arn }
+      Action    = "sts:AssumeRoleWithWebIdentity"
+      Condition = {
+        StringEquals = {
+          "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
+          "token.actions.githubusercontent.com:sub" = "repo:DamodaraBarbosa@107199898/camara-senado-data-transformation@1376544397:environment:ci"
+        }
+      }
+    }]
+  })
+
+  tags = var.tags
+}
+
+# No tags: the CI role that applies this has no iam:TagPolicy.
+resource "aws_iam_policy" "dbt_ci" {
+  name = "${local.prefix}-dbt-ci-${local.environment}"
+
+  lifecycle {
+    create_before_destroy = true
+  }
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid    = "AthenaQueries"
+        Effect = "Allow"
+        Action = [
+          "athena:StartQueryExecution", "athena:StopQueryExecution",
+          "athena:GetQueryExecution", "athena:BatchGetQueryExecution",
+          "athena:GetQueryResults", "athena:GetQueryResultsStream",
+          "athena:ListQueryExecutions", "athena:GetWorkGroup"
+        ]
+        Resource = [aws_athena_workgroup.dbt.arn]
+      },
+      {
+        Sid    = "AthenaMetadata"
+        Effect = "Allow"
+        Action = [
+          "athena:GetDataCatalog", "athena:GetDatabase", "athena:ListDatabases",
+          "athena:GetTableMetadata", "athena:ListTableMetadata"
+        ]
+        Resource = ["${local.dbt_athena_arn}:datacatalog/AwsDataCatalog"]
+      },
+      {
+        Sid      = "AthenaList"
+        Effect   = "Allow"
+        Action   = ["athena:ListDataCatalogs", "athena:ListWorkGroups"]
+        Resource = ["*"]
+      },
+      {
+        Sid    = "GlueListDatabases"
+        Effect = "Allow"
+        Action = ["glue:GetDatabase", "glue:GetDatabases"]
+        Resource = [
+          "${local.dbt_glue_arn}:catalog",
+          "${local.dbt_glue_arn}:database/*"
+        ]
+      },
+      {
+        Sid    = "GlueReadDevAndProdRaw"
+        Effect = "Allow"
+        Action = [
+          "glue:GetTable", "glue:GetTables",
+          "glue:GetTableVersion", "glue:GetTableVersions",
+          "glue:GetPartition", "glue:GetPartitions", "glue:BatchGetPartition"
+        ]
+        Resource = concat(
+          ["${local.dbt_glue_arn}:catalog"],
+          [for db in local.dbt_read_databases : "${local.dbt_glue_arn}:database/${db}"],
+          [for db in local.dbt_read_databases : "${local.dbt_glue_arn}:table/${db}/*"]
+        )
+      },
+      {
+        # DeleteDatabase is also authorized against the database's tables and
+        # user defined functions.
+        Sid    = "GlueCiDatabases"
+        Effect = "Allow"
+        Action = [
+          "glue:CreateDatabase", "glue:DeleteDatabase",
+          "glue:GetTable", "glue:GetTables",
+          "glue:CreateTable", "glue:UpdateTable", "glue:DeleteTable",
+          "glue:GetTableVersion", "glue:GetTableVersions",
+          "glue:DeleteTableVersion", "glue:BatchDeleteTableVersion",
+          "glue:GetPartition", "glue:GetPartitions", "glue:BatchGetPartition",
+          "glue:CreatePartition", "glue:BatchCreatePartition", "glue:UpdatePartition",
+          "glue:DeletePartition", "glue:BatchDeletePartition",
+          "glue:GetUserDefinedFunction", "glue:GetUserDefinedFunctions",
+          "glue:DeleteUserDefinedFunction"
+        ]
+        Resource = [
+          "${local.dbt_glue_arn}:catalog",
+          "${local.dbt_glue_arn}:database/${local.dbt_ci_database_prefix}*",
+          "${local.dbt_glue_arn}:table/${local.dbt_ci_database_prefix}*/*",
+          "${local.dbt_glue_arn}:userDefinedFunction/${local.dbt_ci_database_prefix}*/*"
+        ]
+      },
+      {
+        Sid    = "S3Bucket"
+        Effect = "Allow"
+        Action = [
+          "s3:ListBucket", "s3:GetBucketLocation", "s3:ListBucketMultipartUploads"
+        ]
+        Resource = ["arn:aws:s3:::${local.dbt_bucket}"]
+      },
+      {
+        Sid      = "S3ReadDevTables"
+        Effect   = "Allow"
+        Action   = ["s3:GetObject"]
+        Resource = ["arn:aws:s3:::${local.dbt_bucket}/dbt/*"]
+      },
+      {
+        Sid      = "S3ProdBucketLocation"
+        Effect   = "Allow"
+        Action   = ["s3:GetBucketLocation"]
+        Resource = ["arn:aws:s3:::${local.dbt_prod_bucket}"]
+      },
+      {
+        Sid      = "S3ListProdRaw"
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket"]
+        Resource = ["arn:aws:s3:::${local.dbt_prod_bucket}"]
+        Condition = {
+          StringLike = { "s3:prefix" = ["raw/", "raw/*"] }
+        }
+      },
+      {
+        Sid      = "S3ReadProdRaw"
+        Effect   = "Allow"
+        Action   = ["s3:GetObject"]
+        Resource = ["arn:aws:s3:::${local.dbt_prod_bucket}/raw/*"]
+      },
+      {
+        Sid    = "S3WriteCiAndResults"
+        Effect = "Allow"
+        Action = [
+          "s3:GetObject", "s3:PutObject", "s3:DeleteObject",
+          "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"
+        ]
+        Resource = [
+          "arn:aws:s3:::${local.dbt_bucket}/dbt/ci/*",
+          "arn:aws:s3:::${local.dbt_bucket}/athena-results/*"
+        ]
+      }
+    ]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "dbt_ci" {
+  role       = aws_iam_role.dbt_ci.name
+  policy_arn = aws_iam_policy.dbt_ci.arn
+}
+
+# Safety net: the CI job deletes its own files; this removes what a cancelled or
+# crashed run leaves behind.
+resource "aws_s3_bucket_lifecycle_configuration" "dbt_ci" {
+  bucket = aws_s3_bucket.catalog[local.dbt_bucket].id
+
+  rule {
+    id     = "expire-dbt-ci"
+    status = "Enabled"
+
+    filter {
+      prefix = "dbt/ci/"
+    }
+
+    expiration {
+      days = 7
+    }
+
+    abort_incomplete_multipart_upload {
+      days_after_initiation = 1
+    }
+  }
+}
