@@ -397,6 +397,21 @@ resource "aws_s3_bucket_lifecycle_configuration" "dbt_ci" {
       days_after_initiation = 1
     }
   }
+
+  # Resultados de consulta do Power BI (bi.tf). Fica aqui porque o S3 aceita uma
+  # unica configuracao de ciclo de vida por bucket.
+  rule {
+    id     = "expire-bi-athena-results"
+    status = "Enabled"
+
+    filter {
+      prefix = local.bi_results_prefix
+    }
+
+    expiration {
+      days = 7
+    }
+  }
 }
 
 # ---------------------------------------------------------------------------
