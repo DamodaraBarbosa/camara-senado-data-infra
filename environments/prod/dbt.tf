@@ -159,3 +159,140 @@ resource "aws_iam_role_policy_attachment" "dbt" {
   role       = aws_iam_role.dbt.name
   policy_arn = aws_iam_policy.dbt.arn
 }
+
+# ---------------------------------------------------------------------------
+# dbt no ECS: ultima task das DAGs de ingestao (camara-senado-data-ingestion,
+# airflow/dags/camera_ingestion_dag.py). Roda no cluster da ingestao, com imagem
+# propria publicada pelo job deploy de camara-senado-data-transformation.
+# Nao roda dentro do Airflow porque o host tem 913 MB de RAM e ja usa swap.
+# ---------------------------------------------------------------------------
+resource "aws_ecr_repository" "dbt" {
+  name                 = lower("${local.prefix}-dbt-${local.environment}")
+  image_tag_mutability = "MUTABLE"
+
+  image_scanning_configuration {
+    scan_on_push = true
+  }
+
+  tags = var.tags
+}
+
+resource "aws_ecr_lifecycle_policy" "dbt" {
+  repository = aws_ecr_repository.dbt.name
+
+  policy = jsonencode({
+    rules = [{
+      rulePriority = 1
+      description  = "Keep only the 5 most recent images"
+      selection = {
+        tagStatus   = "any"
+        countType   = "imageCountMoreThan"
+        countNumber = 5
+      }
+      action = { type = "expire" }
+    }]
+  })
+}
+
+# Push separado da policy aws_iam_policy.dbt: aquela tambem e anexada ao role da
+# task, que nao pode sobrescrever a propria imagem.
+# Sem tags: o role de CI que aplica isto nao tem iam:TagPolicy.
+resource "aws_iam_policy" "dbt_ecr_push" {
+  name = "${local.prefix}-dbt-ecr-push-${local.environment}"
+
+  lifecycle {
+    create_before_destroy = true
+  }
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid      = "EcrLogin"
+        Effect   = "Allow"
+        Action   = ["ecr:GetAuthorizationToken"]
+        Resource = ["*"]
+      },
+      {
+        Sid    = "EcrPush"
+        Effect = "Allow"
+        Action = [
+          "ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage",
+          "ecr:GetDownloadUrlForLayer", "ecr:InitiateLayerUpload",
+          "ecr:UploadLayerPart", "ecr:CompleteLayerUpload", "ecr:PutImage"
+        ]
+        Resource = [aws_ecr_repository.dbt.arn]
+      }
+    ]
+  })
+}
+
+resource "aws_iam_role_policy_attachment" "dbt_ecr_push" {
+  role       = aws_iam_role.dbt.name
+  policy_arn = aws_iam_policy.dbt_ecr_push.arn
+}
+
+# Role da task, separado do role OIDC do deploy, com a mesma policy de dados.
+resource "aws_iam_role" "dbt_task" {
+  name = "${local.prefix}_dbt_task_${local.environment}"
+
+  assume_role_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect    = "Allow"
+      Principal = { Service = "ecs-tasks.amazonaws.com" }
+      Action    = "sts:AssumeRole"
+    }]
+  })
+
+  tags = var.tags
+}
+
+resource "aws_iam_role_policy_attachment" "dbt_task" {
+  role       = aws_iam_role.dbt_task.name
+  policy_arn = aws_iam_policy.dbt.arn
+}
+
+# 30 dias cobrem quatro execucoes semanais, como nos logs da ingestao de prod.
+resource "aws_cloudwatch_log_group" "dbt" {
+  name              = "/ecs/${local.prefix}-dbt-task-${local.environment}"
+  retention_in_days = 30
+  tags              = var.tags
+}
+
+resource "aws_ecs_task_definition" "dbt" {
+  family                   = "${local.prefix}-dbt-task-${local.environment}"
+  network_mode             = "awsvpc"
+  requires_compatibilities = ["FARGATE"]
+  cpu                      = "1024"
+  memory                   = "2048"
+  execution_role_arn       = aws_iam_role.ecs_task_execution_role.arn
+  task_role_arn            = aws_iam_role.dbt_task.arn
+
+  container_definitions = jsonencode([
+    {
+      name      = "dbt-container"
+      image     = "${aws_ecr_repository.dbt.repository_url}:latest"
+      essential = true
+
+      logConfiguration = {
+        logDriver = "awslogs"
+        options = {
+          "awslogs-group"         = aws_cloudwatch_log_group.dbt.name
+          "awslogs-region"        = var.aws_region
+          "awslogs-stream-prefix" = "ecs"
+        }
+      }
+
+      # Lidas pelo profiles.yml da imagem. O comando vem do EcsRunTaskOperator.
+      environment = [
+        { name = "DBT_DEFAULT_TARGET", value = local.environment },
+        { name = "${upper(local.environment)}_BUCKET", value = local.dbt_bucket },
+        { name = "${upper(local.environment)}_REGION", value = var.aws_region },
+        { name = "${upper(local.environment)}_WORKGROUP", value = aws_athena_workgroup.dbt.name }
+      ]
+    }
+  ])
+
+  tags = var.tags
+}
