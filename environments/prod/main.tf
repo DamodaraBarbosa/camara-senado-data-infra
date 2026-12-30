@@ -647,6 +647,25 @@ resource "aws_s3_bucket_lifecycle_configuration" "catalog" {
         }
     }
 
+    # Resultados de consulta do Power BI (bi.tf), so no bucket da camara. As
+    # versoes antigas caem na regra de nao-atuais acima.
+    dynamic "rule" {
+        for_each = each.key == local.bi_bucket ? [1] : []
+
+        content {
+            id     = "expire-bi-athena-results"
+            status = "Enabled"
+
+            filter {
+                prefix = local.bi_results_prefix
+            }
+
+            expiration {
+                days = 7
+            }
+        }
+    }
+
     # Sem transicao para Glacier IR em raw/: o dbt rele o historico inteiro a
     # cada build, e o GIR cobra por GB lido (US$ 0,03) mais do que economiza por
     # mes (~US$ 0,019/GB). Em 2026-12-23 foram 442 GB recuperados, US$ 13,28.
